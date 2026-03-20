@@ -29,6 +29,15 @@ class Scanner:
                 raise argparse.ArgumentTypeError('Malformed static network rule {!r}, expecting \'domain:protocol\''.format(arg))
             return arg
 
+        def check_dbus_rule(arg):
+            # Expected format: bus:access:name  (name is optional)
+            parts = arg.split(':', 2)
+            if len(parts) < 2:
+                raise argparse.ArgumentTypeError(
+                    'Malformed static dbus rule {!r},'
+                    " expecting 'bus:access' or 'bus:access:name'".format(arg))
+            return arg
+
         parser.add_argument('--rule', metavar='PATH:MODE',
                             dest='rules', action='append', default=[], type=check_path_rule,
                             help='Accepts as argument path-based rule, where access MODE'
@@ -39,6 +48,15 @@ class Scanner:
         parser.add_argument('--network', metavar='DOMAIN:PROTOCOL',
                             dest='networks', action='append', default=[], type=check_net_rule,
                             help='Accepts as argument a network rule, e.g.: inet6:stream.')
+        parser.add_argument('--dbus', metavar='BUS:ACCESS[:NAME]',
+                            dest='dbus', action='append', default=[], type=check_dbus_rule,
+                            help='Accepts as argument a D-Bus rule in the form'
+                            + ' BUS:ACCESS or BUS:ACCESS:NAME, e.g.:'
+                            + ' system:bind:com.example.Foo.'
+                            + ' BUS is "session" or "system"; ACCESS is one or more'
+                            + ' of "send", "receive", "bind", "eavesdrop"'
+                            + ' (comma-separated); NAME is an optional D-Bus'
+                            + ' service name.')
 
     def once(self, _):
         new_files = []
@@ -52,4 +70,10 @@ class Scanner:
         for network in self.networks:
             domain, protocol = network.split(':')
             self.profile.add_network(domain, protocol)
+        for dbus_rule in self.dbus:
+            parts = dbus_rule.split(':', 2)
+            bus = parts[0]
+            access = parts[1]
+            name = parts[2] if len(parts) > 2 else None
+            self.profile.add_dbus(bus=bus, access=access, name=name)
         return new_files

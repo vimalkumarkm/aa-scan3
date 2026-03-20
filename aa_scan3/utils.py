@@ -23,6 +23,7 @@ class AAprofile:
         self.paths = dict()
         self.capabilities = set()
         self.networks = collections.defaultdict(set)
+        self.dbus_rules = []
         self.current_child = None
         self.children = dict()
 
@@ -59,6 +60,38 @@ class AAprofile:
         else:
             self.networks[domain].add(protocol)
 
+    def add_dbus(self, bus=None, access=None, path=None, name=None,
+                 interface=None, member=None, peer_label=None, peer_name=None):
+        """Add a D-Bus rule to the profile.
+
+        :param bus:        Bus type: 'session', 'system', or 'accessibility'
+        :param access:     Comma-separated access list: 'send', 'receive',
+                           'bind', 'eavesdrop'
+        :param path:       D-Bus object path (e.g. '/com/example/Foo')
+        :param name:       D-Bus service name (e.g. 'com.example.Foo')
+        :param interface:  D-Bus interface name (e.g. 'com.example.Foo')
+        :param member:     D-Bus method or signal name
+        :param peer_label: AppArmor label of the peer process
+        :param peer_name:  D-Bus name of the peer process
+        """
+        rule = {}
+        for k, v in [('bus', bus), ('access', access), ('path', path),
+                     ('name', name), ('interface', interface),
+                     ('member', member), ('peer_label', peer_label),
+                     ('peer_name', peer_name)]:
+            if v is not None:
+                rule[k] = v
+        if not rule:
+            return
+        if self.current_child:
+            self.children[self.current_child].add_dbus(
+                bus=bus, access=access, path=path, name=name,
+                interface=interface, member=member,
+                peer_label=peer_label, peer_name=peer_name)
+        else:
+            if rule not in self.dbus_rules:
+                self.dbus_rules.append(rule)
+
     def start_child_profile(self, path):
         if self.current_child:
             raise RecursionError('recursive children not allowed,'
@@ -90,6 +123,11 @@ class AAprofile:
         for domain in self.networks:
             for proto in self.networks[domain]:
                 yield (domain, proto)
+
+    def get_dbus(self):
+        """Yield D-Bus rules as dicts with the rule fields as keys."""
+        for rule in self.dbus_rules:
+            yield rule
 
     def get_children(self):
         for path in self.children:

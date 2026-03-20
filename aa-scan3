@@ -199,6 +199,29 @@ def main():
             for domain, proto in sorted(profile.get_networks()):
                 dump('    network {} {},'.format(domain, proto))
 
+            for rule in profile.get_dbus():
+                parts = []
+                if 'access' in rule:
+                    parts.append('({})'.format(rule['access']))
+                if 'bus' in rule:
+                    parts.append('bus={}'.format(rule['bus']))
+                if 'path' in rule:
+                    parts.append('path="{}"'.format(rule['path']))
+                if 'name' in rule:
+                    parts.append('name="{}"'.format(rule['name']))
+                if 'interface' in rule:
+                    parts.append('interface="{}"'.format(rule['interface']))
+                if 'member' in rule:
+                    parts.append('member="{}"'.format(rule['member']))
+                peer_parts = []
+                if 'peer_label' in rule:
+                    peer_parts.append('label="{}"'.format(rule['peer_label']))
+                if 'peer_name' in rule:
+                    peer_parts.append('name="{}"'.format(rule['peer_name']))
+                if peer_parts:
+                    parts.append('peer=({})'.format(', '.join(peer_parts)))
+                dump('    dbus {},'.format(' '.join(parts)))
+
             for child in profile.get_children():
                 dump('    {} Cx,'.format(_emit_path(child.get_path())))
                 _dump_profile(depth+1, child)

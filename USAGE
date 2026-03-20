@@ -1,0 +1,797 @@
+// vim: ft=asciidoc
+
+aa-scan3 Usage Guide
+====================
+
+Introduction
+------------
+
+`aa-scan3` is a *build-time* static analysis tool that generates AppArmor
+profiles by inspecting executables and their associated files.  Unlike the
+AppArmor run-time learning tool (`aa-genprof`/`aa-logprof`), `aa-scan3` does
+not need to execute the target program; it statically analyses ELF binaries,
+scripts, D-Bus service files, Qt resource files, and manually authored
+snippet files to derive the profile rules.
+
+This guide covers:
+
+* All global command-line options
+* Every built-in plugin, its purpose, and its specific options (with examples)
+* The `dbus` plugin that provides D-Bus rule generation
+* How to author snippet files and static rules
+* How to write a brand-new plugin
+* A mapping of `aa-genprof` complain-mode rule categories to aa-scan3 coverage
+
+
+Global Options
+--------------
+
+----
+aa-scan3 --root-dir DIR --staging-dir DIR [options] FILE
+----
+
+`--root-dir DIR` / `-r DIR` _(required)_::
+  The root of the target file-system image.  All paths in the generated
+  profile are relative to this directory.  The scanned `FILE` must exist
+  under this root.
+
+`--staging-dir DIR` / `-s DIR` _(required)_::
+  The "staging" (sysroot) directory – typically the build output directory.
+  Plugins that need to inspect files not present in the final root (e.g.
+  header files, D-Bus configuration, Qt module `qmldir` files) search here.
+
+`--output-file FILE` / `-o FILE`::
+  Write the generated profile to `FILE` instead of standard output.
+
+`--enforce` / `--complain`::
+  Emit a profile in *enforced* mode (the default) or in *complain* mode
+  (equivalent to running `aa-genprof` and then selecting "Complain" before
+  saving).  In complain mode the emitted profile contains:
++
+----
+/path/to/exe flags=(complain) {
+    ...
+}
+----
+
+`--debug`::
+  Print verbose diagnostic messages to stdout while scanning.  Useful when
+  a plugin silently skips a file or does not generate the expected rule.
+
+
+Quick-Start Examples
+--------------------
+
+Generate a profile for a system daemon:
+
+----
+aa-scan3 \
+  --root-dir   /path/to/rootfs \
+  --staging-dir /path/to/staging \
+  --output-file /etc/apparmor.d/usr.sbin.my-daemon \
+  /usr/sbin/my-daemon
+----
+
+Generate a *complain-mode* profile and save it:
+
+----
+aa-scan3 --complain \
+  -r /rootfs -s /staging \
+  -o /etc/apparmor.d/usr.bin.myapp \
+  /usr/bin/myapp
+----
+
+Add explicit capabilities and a network rule from the command line:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --static-capability net_admin \
+  --static-network inet:tcp \
+  /usr/bin/myapp
+----
+
+
+Built-in Plugins
+----------------
+
+aa-scan3 is fully plugins-based.  Every plugin operates on the same scanned
+file and may emit additional files to be scanned in turn (a *scan* plugin) or
+transform the paths before they appear in the final profile (a *mangle*
+plugin).
+
+The plugin sections in `--help` output are labelled with their type in square
+brackets: `[scan]` or `[mangle]`.
+
+
+plugin: `elf` [scan]
+~~~~~~~~~~~~~~~~~~~~
+
+*Purpose*: reads ELF `DT_NEEDED` entries and generates `mr` (map + read)
+rules for every shared library the executable links against, then recurses
+into each library to handle its own dependencies.
+
+Options:
+
+`--elf-lib-dirs DIRS`::
+  Comma-separated list of directories (relative to root/staging) where
+  libraries are searched.  Default: `/lib,/usr/lib`.
+
+`--elf-self-read`::
+  Also emit an `r` rule for the executable itself.  Required when the binary
+  is linked with `-Wl,-z,relro` or `-Wl,-z,now` (RELRO/BIND_NOW hardening).
+
+Example – explicitly specify additional lib directories:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --elf-lib-dirs /lib,/usr/lib,/usr/lib/x86_64-linux-gnu \
+  /usr/sbin/my-daemon
+----
+
+Example – RELRO-hardened binary that reads itself:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --elf-self-read \
+  /usr/sbin/my-daemon
+----
+
+Typical generated rules:
+
+----
+/lib/x86_64-linux-gnu/libc.so.6 mr,
+/lib/x86_64-linux-gnu/libpthread.so.0 mr,
+/usr/lib/libmylib.so.1 mr,
+----
+
+
+plugin: `script` [scan]
+~~~~~~~~~~~~~~~~~~~~~~~
+
+*Purpose*: detects interpreted scripts via the shebang (`#!`) line and adds
+the interpreter as a file to be scanned, plus an `r` rule for the script.
+
+Options:
+
+`--script-self-read`::
+  Emit an `r` rule for the interpreter itself.  Useful when the interpreter
+  (e.g. `/usr/bin/python3`) is RELRO-hardened.
+
+Example:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --script-self-read \
+  /usr/bin/my-script
+----
+
+Given a script `/usr/bin/my-script` with shebang `#!/usr/bin/python3`,
+the plugin adds:
+
+* `/usr/bin/my-script r,` – the script itself
+* recurse into `/usr/bin/python3` (all other plugins run on the interpreter)
+
+If `--script-self-read` is given:
+
+* `/usr/bin/python3 r,` – the interpreter
+
+
+plugin: `snippet` [scan]
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+*Purpose*: reads hand-authored AppArmor rule "snippets" from `.aa*` files
+co-located with the scanned binary in the staging directory, and from
+explicit files given on the command line.  This is the primary mechanism for
+specifying rules that cannot be derived by static analysis (e.g. runtime
+`/proc` access, signal handling, ptrace, mount, or Unix socket rules).
+
+Snippet file lookup::
+  For a scanned file `/path/to/bin`, the snippet plugin looks for all files
+  matching `<staging_dir>/path/to/bin.aa*` (any suffix after `.aa`).
+
+Snippet file format::
+  Each line is one rule, terminated by a newline.  Trailing commas are
+  stripped automatically.  Blank lines and unrecognised lines are silently
+  ignored.  Supported rule types:
+
+  - *Path rules*: `<path> <mode>` – e.g. `/etc/myapp.conf r`
+  - *Capability rules*: `capability <name>` – e.g. `capability net_admin`
+  - *Network rules*: `network <domain> <protocol>` – e.g. `network inet stream`
+  - *D-Bus rules*: `dbus [(<access>)] [bus=<bus>] [name="<name>"]
+    [path="<path>"] [interface="<iface>"] [member="<member>"]
+    [peer=(<peer_spec>)]`
+  - *Child profiles*: `profile <path> {` ... `}` block (rules inside are
+    not mangled)
+
+Example snippet file `/staging/usr/sbin/my-daemon.aa`:
+
+----
+/etc/my-daemon.conf r,
+/var/log/my-daemon/ rw,
+/var/log/my-daemon/** rw,
+/run/my-daemon.pid rw,
+capability net_admin,
+capability sys_resource,
+network inet stream,
+network inet6 stream,
+dbus (bind) bus=system name="com.example.MyDaemon",
+----
+
+Command-line snippet file (applied regardless of `--snippet-disable`):
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --snippet-file /path/to/extra-rules.aa \
+  /usr/sbin/my-daemon
+----
+
+Disable auto-discovery while keeping explicit files:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --snippet-disable \
+  --snippet-file /path/to/rules.aa \
+  /usr/sbin/my-daemon
+----
+
+Wildcard expansion for shared-library paths::
+  When a path rule contains a `*` or `**` wildcard *and* the mode includes
+  `m` (memory-map / shared library), passing `--snippet-expand-wildcards`
+  causes the snippet plugin to expand the wildcard against the `root-dir`
+  filesystem image and emit one concrete path for every matching regular file.
+  The special path `/**` is never expanded.
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --snippet-expand-wildcards \
+  /usr/bin/myapp
+----
+
+
+plugin: `static` [scan]
+~~~~~~~~~~~~~~~~~~~~~~~
+
+*Purpose*: injects rules directly from the command line without reading any
+file.  Useful for scripted profile generation or CI pipelines.
+
+Options:
+
+`--static-rule PATH:MODE`::
+  Add a file-path rule.  Can be repeated.  Example:
+  `--static-rule /etc/ssl/certs/**:r`
+
+`--static-capability CAPABILITY`::
+  Add a capability rule.  Can be repeated.  Example:
+  `--static-capability dac_override`
+
+`--static-network DOMAIN:PROTOCOL`::
+  Add a network rule.  Can be repeated.  Example:
+  `--static-network inet:stream`
+
+`--static-dbus BUS:ACCESS[:NAME]`::
+  Add a D-Bus rule.  Can be repeated.
+  `BUS` is `system` or `session`.
+  `ACCESS` is one or more comma-separated access types:
+  `send`, `receive`, `bind`, `eavesdrop`.
+  `NAME` (optional) is the D-Bus service name.
+  Example: `--static-dbus system:bind:com.example.MyApp`
+
+Full example:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --static-rule /etc/myapp.conf:r \
+  --static-rule /var/run/myapp/**:rw \
+  --static-capability sys_ptrace \
+  --static-network unix:stream \
+  --static-dbus session:send:org.freedesktop.Notifications \
+  /usr/bin/myapp
+----
+
+
+plugin: `dbus` [scan]
+~~~~~~~~~~~~~~~~~~~~~
+
+*Purpose*: automatically discovers the D-Bus service names and access rights
+of the scanned executable by parsing D-Bus service files and XML policy
+configuration files present in the staging directory.
+
+Lookup locations (all under `--staging-dir`):
+
+* `/usr/share/dbus-1/services/*.service`         – session bus services
+* `/usr/share/dbus-1/system-services/*.service`  – system bus services
+* `/etc/dbus-1/system.d/*.conf`                  – system bus policy
+* `/etc/dbus-1/session.d/*.conf`                 – session bus policy
+
+A D-Bus `.service` file with an `Exec=` field that matches the scanned
+executable path causes the plugin to emit `dbus (bind)` and
+`dbus (receive)` rules for the advertised service `Name=`.
+
+D-Bus XML policy (`.conf`) files are parsed for `<allow own=...>`,
+`<allow send_destination=...>`, and `<allow receive_sender=...>` elements.
+Rules with `own=` become `dbus (bind)` rules; `send_destination=` become
+`dbus (send)` rules; `receive_sender=` become `dbus (receive)` rules.
+
+Options:
+
+`--dbus-enable` / `--dbus-disable`::
+  Enable (default) or disable D-Bus file scanning.
+
+Example – system daemon that owns a D-Bus name:
+
+Given `/staging/usr/share/dbus-1/system-services/com.example.MyDaemon.service`:
+----
+[D-BUS Service]
+Name=com.example.MyDaemon
+Exec=/usr/sbin/my-daemon
+----
+
+And `/staging/etc/dbus-1/system.d/my-daemon.conf`:
+----
+<?xml version="1.0"?>
+<busconfig>
+  <policy user="my-daemon">
+    <allow own="com.example.MyDaemon"/>
+    <allow send_destination="com.example.MyDaemon"/>
+  </policy>
+</busconfig>
+----
+
+Running:
+
+----
+aa-scan3 -r /rootfs -s /staging /usr/sbin/my-daemon
+----
+
+Generates (among other rules):
+
+----
+dbus (bind) bus=system name="com.example.MyDaemon",
+dbus (receive) bus=system name="com.example.MyDaemon",
+dbus (send) bus=system name="com.example.MyDaemon",
+----
+
+Disable D-Bus scanning:
+
+----
+aa-scan3 -r /rootfs -s /staging --dbus-disable /usr/sbin/my-daemon
+----
+
+
+plugin: `chroot` [mangle]
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+*Purpose*: prepends a chroot directory to every emitted path.  Use this when
+the target runs inside a chroot and the AppArmor profile must reflect
+absolute paths on the host.
+
+Options:
+
+`--chroot-dir DIR`::
+  The chroot prefix to prepend.  Default: no chroot (paths are emitted
+  as-is).
+
+Out-of-chroot paths::
+  Paths that start with `/=/` are treated as *out-of-chroot* references
+  (e.g. for files shared via file descriptors).  The `/=` prefix is removed
+  and the chroot directory is *not* prepended.  If no `--chroot-dir` is set
+  and an out-of-chroot path is encountered, a warning is emitted.
+
+Example:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --chroot-dir /chroot/container \
+  /usr/bin/myapp
+----
+
+A rule `/usr/bin/myapp` becomes `/chroot/container/usr/bin/myapp` in the
+emitted profile.
+
+
+plugin: `replace` [mangle]
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+*Purpose*: applies sed-style regular-expression substitutions to every path
+before it is emitted.  The placeholder `@PROG_NAME@` is always replaced with
+the short name of the scanned executable (i.e. the basename without arguments).
+
+Options:
+
+`--replace-regexp s/REGEXP/REPLACE/`::
+  A sed(1)-style substitution.  Can be repeated; substitutions are applied
+  in order.  Back-references `\1`–`\9` are supported; `&` is *not*.
+
+Example – replace a library version suffix with a wildcard:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  '--replace-regexp s|/usr/lib/libfoo\.so\.[0-9.]*|/usr/lib/libfoo.so.*|' \
+  /usr/bin/myapp
+----
+
+Example – use the program name placeholder:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  '--replace-regexp s|/var/run/PLACEHOLDER|/var/run/@PROG_NAME@|' \
+  /usr/bin/myapp
+----
+
+If the executable is `/usr/bin/myapp`, `@PROG_NAME@` expands to `myapp`.
+
+
+plugin: `qrc` [scan]
+~~~~~~~~~~~~~~~~~~~~~
+
+*Purpose*: handles Qt Resource Collection (`.qrc`) files embedded in ELF
+binaries built with the modified `rcc` wrapper (see `extras/rcc.wrapper`).
+The plugin:
+
+1. Extracts embedded QRC paths from the binary's `.rodata` section.
+2. Lists the resources declared in each QRC file.
+3. Scans QML/JS resources for `import` statements.
+4. Recursively resolves QML module directories, generating `r` rules for
+   `.qml`, `.js`, and `.so` plugin files.
+
+Options:
+
+`--qrc-rcc RCC`::
+  Path to the `rcc` utility (Qt resource compiler).  If omitted, no QRC
+  scanning is attempted.
+
+`--qrc-base-dir DIR`::
+  Base directory (relative to root) under which all QML modules live
+  (e.g. `/usr/lib/qt5/qml`).
+
+`--qrc-pattern PATTERN`::
+  The string pattern that the modified `rcc` wrapper embeds before each
+  QRC path in the binary (e.g. `QRC_LIST`).
+
+`--qrc-files FILE`::
+  Explicitly add a QRC file to scan.  Can be repeated.
+
+`--qrc-internal PREFIX`::
+  Mark modules whose name starts with `PREFIX` as internal (C++ implemented)
+  and skip them.  Can be repeated.
+
+`--qrc-strict`::
+  Treat missing resources or modules as fatal errors rather than warnings.
+
+Example:
+
+----
+aa-scan3 -r /rootfs -s /staging \
+  --qrc-rcc /usr/lib/qt5/bin/rcc \
+  --qrc-base-dir /usr/lib/qt5/qml \
+  --qrc-pattern QRC_LIST \
+  --qrc-internal MyCompany \
+  /usr/bin/my-qt-app
+----
+
+
+Combining Plugins
+-----------------
+
+All plugins are always active simultaneously.  You can combine any number
+of their options in a single invocation.  The following comprehensive example
+covers a typical embedded-Linux daemon:
+
+----
+aa-scan3 \
+  --root-dir   /build/rootfs \
+  --staging-dir /build/staging \
+  --output-file /etc/apparmor.d/usr.sbin.my-daemon \
+  --enforce \
+  \
+  --elf-lib-dirs /lib,/usr/lib,/usr/lib/aarch64-linux-gnu \
+  --elf-self-read \
+  \
+  --snippet-file /project/apparmor/my-daemon-base.aa \
+  --snippet-expand-wildcards \
+  \
+  --static-capability net_admin \
+  --static-capability sys_resource \
+  --static-network inet:stream \
+  --static-network inet6:stream \
+  --static-dbus system:bind:com.example.MyDaemon \
+  \
+  --replace-regexp 's|/usr/lib/my-daemon-[0-9.]+/|/usr/lib/my-daemon-*/|' \
+  \
+  /usr/sbin/my-daemon
+----
+
+
+Writing a New Plugin
+--------------------
+
+A plugin is a single Python 3.5+ file placed in the `aa_scan3/plugins/`
+directory.  The filename (without `.py`) becomes the plugin name.  Plugin
+names must consist only of letters, underscores, and digits.
+
+Minimum skeleton:
+
+----
+"""
+One-paragraph description of what this plugin does.
+This text appears in the --help output under the plugin's section.
+"""
+
+
+class Scanner:
+    def __init__(self, parser):
+        # Register any command-line options specific to this plugin.
+        # Use only long options (--option-name).
+        # The plugin name is automatically prepended, so
+        #   parser.add_argument('--my-option')
+        # becomes --myplugin-my-option on the command line.
+        pass
+
+    def scan(self, path):
+        # Called for every file that needs to be scanned.
+        # path: absolute path *relative to root_dir* (e.g. '/usr/lib/libfoo.so')
+        #
+        # Available attributes (set by aa-scan3 after __init__):
+        #   self.profile   – AAprofile object (see Profile API below)
+        #   self.logger    – AALogger object
+        #   self.root_dir  – absolute path to --root-dir
+        #   self.staging_dir – absolute path to --staging-dir
+        #   self.<option>  – value of each --myplugin-<option> argument
+        #
+        # Return an iterable of additional file paths to scan next
+        # (empty iterable or None if nothing to add).
+        return []
+----
+
+
+Profile API
+~~~~~~~~~~~
+
+The `self.profile` attribute exposes the following methods:
+
+`profile.get_path()`::
+  Returns the path of the original scanned file (mangled through registered
+  mangle plugins).
+
+`profile.add_path(path, mode)`::
+  Add a file-access rule.  `mode` is a string made up of any combination of:
++
+[cols="1,4", options="header"]
+|===
+| Character | Meaning
+| `r`        | read
+| `w`        | write
+| `a`        | append
+| `x`        | execute (requires exactly one exec-modifier: `p`, `P`, `c`, `C`,
+               `u`, `U`, or `i`)
+| `m`        | memory-map (also allows shared-library loading)
+| `k`        | file-locking (`fcntl(F_SETLK)`)
+| `l`        | hard-link creation
+|===
+
+`profile.add_capability(capability)`::
+  Add a POSIX capability rule.  Refer to `capabilities(7)` for valid names:
+  `chown`, `dac_override`, `dac_read_search`, `fowner`, `fsetid`, `kill`,
+  `setgid`, `setuid`, `setpcap`, `net_bind_service`, `net_admin`,
+  `net_raw`, `ipc_lock`, `ipc_owner`, `sys_chroot`, `sys_ptrace`,
+  `sys_nice`, `sys_resource`, `sys_time`, `mknod`, `audit_write`, etc.
+
+`profile.add_network(domain, protocol)`::
+  Add a network rule.  Common values:
++
+[cols="1,1", options="header"]
+|===
+| Domain   | Protocol
+| `inet`   | `stream`, `dgram`, `raw`
+| `inet6`  | `stream`, `dgram`, `raw`
+| `unix`   | `stream`, `dgram`, `seqpacket`
+| `netlink`| `raw`
+|===
+
+`profile.add_dbus(bus, access, path, name, interface, member, peer_label, peer_name)`::
+  Add a D-Bus rule.  All parameters are optional keyword arguments:
++
+[cols="1,4", options="header"]
+|===
+| Parameter    | Description
+| `bus`        | `session`, `system`, or `accessibility`
+| `access`     | comma-separated list: `send`, `receive`, `bind`, `eavesdrop`
+| `path`       | D-Bus object path, e.g. `/com/example/Foo`
+| `name`       | D-Bus service name, e.g. `com.example.Foo`
+| `interface`  | D-Bus interface, e.g. `com.example.Foo`
+| `member`     | Method or signal name, e.g. `DoSomething`
+| `peer_label` | AppArmor label of the peer
+| `peer_name`  | D-Bus name of the peer
+|===
+
+`profile.start_child_profile(path)` / `profile.end_child_profile()`::
+  Begin and end a *child profile* block.  All `add_*` calls between these
+  two are attributed to a child profile for `path`.  Only one level of
+  nesting is supported.
+
+`profile.joinpath(*components)`::
+  Like `os.path.join()`, but a leading `/` in any component does *not*
+  discard previous components.  Use this to concatenate root/staging paths
+  with relative target paths.
+
+`profile.get_paths()` / `profile.get_capabilities()` / `profile.get_networks()` / `profile.get_dbus()`::
+  Iterators over the rules accumulated so far.  Use these only if your
+  plugin needs to inspect what has already been added.
+
+
+Scan vs. Mangle vs. Both
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+A *scan* plugin implements `scan(path)` and/or `once(path)`.
+
+`scan(path)`::
+  Called for every file in the scan queue (including transitive dependencies
+  discovered by other plugins).  Returns an iterable of additional paths
+  to enqueue.
+
+`once(path)`::
+  Called exactly once before any `scan()` is ever invoked.  Returns an
+  iterable of additional paths to enqueue.  Use it for initialisation that
+  must happen before the main scan loop starts.
+
+A *mangle* plugin implements `mangle(path)` and/or `emit(path)`.
+
+`mangle(path)`::
+  Called for every path *before* it is used for file-system lookups and
+  before rules are stored.  Return the transformed path, or return `None`
+  or an empty string to drop the rule entirely.
+
+`emit(path)`::
+  Called for every path *when it is written* to the profile output.  Use it
+  for transformations that should appear in the output but not affect
+  scanning (e.g. prepending a chroot prefix).  Must not return an empty
+  string or `None`.
+
+A plugin may implement methods from both categories (scan + mangle), but this
+is generally discouraged to keep concerns separate.
+
+
+Minimal Plugin Example – `/proc` access helper
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The following plugin adds commonly-needed `/proc` access rules based on
+capabilities detected in the profile by other plugins (e.g. if
+`net_admin` is present, also allow `/proc/net/**`):
+
+----
+"""
+Add commonly-needed /proc access rules derived from the
+capabilities already present in the profile.
+
+This is a 'once' plugin: it fires after all scan plugins have
+finished and inspects what capabilities they have added.
+"""
+
+
+class Scanner:
+    def __init__(self, parser):
+        pass
+
+    def once(self, path):
+        # Always allow reading /proc/self
+        self.profile.add_path('/proc/self/**', 'r')
+        return []
+
+    def scan(self, path):
+        # Inspect accumulated capabilities and add related /proc rules
+        caps = set(self.profile.get_capabilities())
+        if 'net_admin' in caps or 'net_raw' in caps:
+            self.profile.add_path('/proc/net/**', 'r')
+        if 'sys_ptrace' in caps:
+            self.profile.add_path('/proc/[0-9]*/**', 'r')
+        return []
+----
+
+Save this as `aa_scan3/plugins/proc.py` and it will be auto-loaded.
+
+
+AppArmor Rule Coverage vs. aa-genprof Complain Mode
+----------------------------------------------------
+
+`aa-genprof` in complain mode captures every denied access at run-time and
+proposes rules to allow them.  The table below lists which rule categories
+`aa-genprof` identifies and how `aa-scan3` provides equivalent coverage.
+
+[cols="1,2,3", options="header"]
+|===
+| AppArmor Rule Type | aa-genprof (run-time) | aa-scan3 coverage (build-time)
+
+| *File access* (r/w/a/x/m/k/l)
+| Traces every `open()`, `mmap()`, `exec()` syscall
+| `elf` plugin (shared libs via DT_NEEDED), `script` plugin (interpreter
+  detection), `snippet` plugin (hand-authored), `static --static-rule`,
+  `qrc` plugin (Qt resources)
+
+| *Capabilities*
+| Traces every `prctl(PR_SET_CAPS)` / privilege escalation
+| `snippet` plugin (hand-authored `capability` lines), `static
+  --static-capability`
+
+| *Network rules* (inet/inet6/unix/netlink…)
+| Traces every `socket()` / `connect()` / `bind()` call
+| `snippet` plugin (hand-authored `network` lines), `static --static-network`
+
+| *D-Bus rules* (send/receive/bind/eavesdrop)
+| Traces every D-Bus method call and signal
+| `dbus` plugin (auto-discovery from service + policy files), `snippet`
+  plugin (hand-authored `dbus` lines), `static --static-dbus`
+
+| *Signal rules* (`signal`)
+| Traces `kill()`, `sigaction()` etc.
+| No automatic detection – use `snippet` with hand-authored rules, e.g.
+  `signal (receive) set=(term, int) peer=/usr/sbin/init,`
+
+| *Ptrace rules* (`ptrace`)
+| Traces `ptrace()` syscall
+| No automatic detection – use `snippet`, e.g.
+  `ptrace (read) peer=@{PROC}/[0-9]*/exe,`
+
+| *Mount rules* (`mount`/`umount`/`remount`/`pivot_root`)
+| Traces `mount()` / `umount2()` syscalls
+| No automatic detection – use `snippet`, e.g.
+  `mount fstype=proc -> /proc/,`
+
+| *Unix socket rules* (`unix`)
+| Traces Unix-domain `socket()` / `connect()` / `bind()`
+| Network rules via `snippet` or `static` (domain=unix), e.g.
+  `network unix stream,`
+
+| *Child profiles* / `Cx` transitions
+| Requires recognizing exec into sub-programs
+| `snippet` plugin supports child profile syntax
+  (`profile /path/to/child { ... }`)
+
+| *Change_profile rules*
+| Traces `aa_change_profile()` calls
+| No automatic detection – use `snippet`, e.g.
+  `change_profile -> /usr/bin/other,`
+
+| *Rlimit rules*
+| Traces `setrlimit()` calls
+| No automatic detection – use `snippet`, e.g.
+  `rlimit nofile <= 1024,`
+|===
+
+
+Recommended Workflow
+--------------------
+
+1. *Initial scan* – run `aa-scan3` with `--complain` and at least the `elf`
+   and `snippet` plugins enabled, using the production root/staging
+   directories:
++
+----
+aa-scan3 --complain -r /rootfs -s /staging \
+  -o /etc/apparmor.d/my-daemon \
+  /usr/sbin/my-daemon
+----
+
+2. *Supplement with hand-authored snippets* – create
+   `<staging>/usr/sbin/my-daemon.aa` with runtime-only rules (capabilities,
+   network, signal, ptrace, mount, D-Bus access not covered by service
+   files…).
+
+3. *Enable the `dbus` plugin* – if the executable owns or contacts D-Bus
+   names, provide service files and policy files in the staging directory and
+   rely on the `dbus` plugin to generate the rules automatically.
+
+4. *Switch to enforce mode* – once the profile is complete, remove `--complain`.
+
+5. *Iterate* – deploy the profile with AppArmor in *complain* mode on a live
+   system, capture additional denials with `aa-logprof`, convert them to
+   snippet rules, and re-run `aa-scan3`.
+
+
+See Also
+--------
+
+* `apparmor(7)`, `apparmor.d(5)`, `apparmor_parser(8)`
+* AppArmor Policy Reference:
+  https://gitlab.com/apparmor/apparmor/-/wikis/AppArmor_Core_Policy_Reference
+* AppArmor Wiki: http://wiki.apparmor.net
+* D-Bus specification: https://dbus.freedesktop.org/doc/dbus-specification.html
