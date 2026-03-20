@@ -99,12 +99,50 @@ class Scanner:
                     self.logger('    -> is a network')
                     _, domain, proto = re.split(' +', l)
                     self.profile.add_network(domain, proto)
+                elif l.startswith('dbus '):
+                    self.logger('    -> is a dbus rule')
+                    self._add_dbus_from_line(l)
                 elif l.startswith('profile '):
                     self.logger('    -> starts a child profile')
                     self.profile.start_child_profile(re.split(' +', l)[-2])
                 elif l.startswith('}'):
                     self.logger('    -> ends a child profile')
                     self.profile.end_child_profile()
+
+    def _add_dbus_from_line(self, line):
+        """Parse a 'dbus ...' snippet line and add the rule to the profile.
+
+        Supported syntax (subset of AppArmor dbus rule syntax):
+          dbus [(<access>[,<access>...])] [bus=<bus>] [name="<name>"]
+               [path="<path>"] [interface="<interface>"] [member="<member>"]
+               [peer=(<peer_spec>[, <peer_spec>...])]
+
+        where <peer_spec> is 'label="<label>"' or 'name="<name>"'.
+        """
+        kwargs = {}
+
+        # access  – parenthesised list after the keyword 'dbus'
+        m = re.match(r'^dbus\s+\(([^)]+)\)', line)
+        if m:
+            kwargs['access'] = m.group(1).replace(' ', '')
+
+        for field in ('bus', 'path', 'name', 'interface', 'member'):
+            m = re.search(r'\b' + field + r'=(?:"([^"]+)"|(\S+))', line)
+            if m:
+                kwargs[field] = m.group(1) if m.group(1) is not None else m.group(2)
+
+        # peer=(label="...", name="...")
+        m = re.search(r'\bpeer=\(([^)]+)\)', line)
+        if m:
+            peer_str = m.group(1)
+            pm = re.search(r'\blabel="([^"]+)"', peer_str)
+            if pm:
+                kwargs['peer_label'] = pm.group(1)
+            pm = re.search(r'\bname="([^"]+)"', peer_str)
+            if pm:
+                kwargs['peer_name'] = pm.group(1)
+
+        self.profile.add_dbus(**kwargs)
 
     def do_expand_wildcards(self, path):
         """Expand wildcards in path, relative to the root_dir, and
